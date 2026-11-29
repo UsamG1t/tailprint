@@ -8,6 +8,7 @@ const create = (tag, text, cls) => {
 };
 const params = new URLSearchParams(location.search);
 let selected = params.get("printer") || "";
+let selectedOwner = null;
 let data = null,
   busy = false,
   page = "print",
@@ -58,12 +59,12 @@ function renderPrinters() {
   if (!data) return;
   const list = document.createDocumentFragment();
   const hosts = [
-    { host: data.host, printers: data.printers, local: true, online: true },
+    { id: data.nodeId, host: data.host, printers: data.printers, local: true, online: true },
     ...data.peers,
   ];
   for (const h of hosts) {
     for (const name of h.printers) {
-      const current = h.local && selected === name;
+      const current = (data.central ? h.id === selectedOwner : h.local) && selected === name;
       const row = create(
         "button",
         undefined,
@@ -74,7 +75,7 @@ function renderPrinters() {
       row.setAttribute("aria-pressed", String(!!current));
       row.append(stack(name, h.host + (!h.online ? " · узел недоступен" : "")));
       row.onclick = () => {
-        if (!h.local) {
+        if (!h.local && !data.central) {
           if (
             el("file").files.length &&
             !confirm(
@@ -87,7 +88,8 @@ function renderPrinters() {
           location.assign(dest);
           return;
         }
-        if (selected !== name) requestKey = null;
+        if (selected !== name || selectedOwner !== h.id) requestKey = null;
+        selectedOwner = h.id;
         selected = name;
         msg("result", "");
         renderPrinters();
@@ -107,7 +109,7 @@ function renderPrinters() {
     );
   }
   el("printers").replaceChildren(list);
-  const available = data.printers.includes(selected);
+  const available = data.central ? hosts.some(h => h.id === selectedOwner && h.online && h.printers.includes(selected)) : data.printers.includes(selected);
   el("chosen").textContent = available
     ? selected
     : "Выберите принтер из списка";
@@ -123,11 +125,11 @@ async function network() {
     el("admin-tab").hidden = !data.admin;
     el("network-error").hidden = !data.error;
     el("network-error").textContent = data.error;
-    el("history-host").textContent = "Задания на " + data.host;
-    if (data.admin && data.url) {
+    el("history-host").textContent = data.central ? "Задания на доступных узлах" : "Задания на " + data.host;
+    if (data.admin && (data.serviceUrl || data.url)) {
       el("client-link").hidden = false;
-      el("address").href = data.url;
-      el("address").textContent = data.url;
+      el("address").href = data.serviceUrl || data.url;
+      el("address").textContent = data.serviceUrl || data.url;
     }
     if (changed) renderPrinters();
   } catch (e) {
@@ -148,7 +150,7 @@ async function historyList() {
         minute: "2-digit",
       });
       row.append(
-        stack(job.name, job.printer + " · " + job.copies + " экз. · " + date),
+        stack(job.name, [job.printer, job.host, job.copies + " экз.", date].filter(Boolean).join(" · ")),
         create(
           "span",
           [statusNames[job.state], job.detail].filter(Boolean).join(" · "),
@@ -163,7 +165,7 @@ async function historyList() {
         : [
             create(
               "p",
-              "С этого устройства пока не отправляли документов на этот узел.",
+              "Заданий с этого устройства пока нет.",
               "empty",
             ),
           ]),
@@ -294,6 +296,7 @@ el("send").onsubmit = async (e) => {
   requestKey ||= uuid();
   const query = new URLSearchParams({
     id: requestKey,
+    owner: selectedOwner || data.nodeId,
     printer: selected,
     copies: el("copies").value,
     name: file.name,

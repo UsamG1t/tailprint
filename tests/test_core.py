@@ -120,7 +120,9 @@ class NetworkTest(unittest.TestCase):
         net = Network(status, 8787)
         with (
             patch("tailprint.network.read_status", return_value=status),
-            patch("tailprint.network.peer_catalog", return_value=["Laser"]),
+            patch(
+                "tailprint.network.read_catalog", return_value={"printers": ["Laser"]}
+            ),
         ):
             net.refresh()
             self.assertEqual(net.peers["p"]["printers"], ["Laser"])

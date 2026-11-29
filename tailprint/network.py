@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -50,7 +51,7 @@ def read_status():
     return status
 
 
-def peer_catalog(ip, port):
+def read_catalog(ip, port):
     conn = http.client.HTTPConnection(ip, port, timeout=2)
     try:
         conn.request("GET", "/api/v1/catalog")
@@ -65,11 +66,50 @@ def peer_catalog(ip, port):
             return None
         if any(not isinstance(p, str) or not 0 < len(p) <= 256 for p in queues):
             return None
-        return queues
+        cluster = data.get("cluster")
+        data["cluster"] = cluster if isinstance(cluster, dict) else {}
+        return data
     except (OSError, ValueError, http.client.HTTPException):
         return None
     finally:
         conn.close()
+
+
+def peer_catalog(ip, port):
+    catalog = read_catalog(ip, port)
+    return catalog["printers"] if catalog else None
+
+
+def reachable_primary(host):
+    conn = http.client.HTTPSConnection(host, timeout=3)
+    try:
+        conn.request("GET", "/api/v1/catalog")
+        resp = conn.getresponse()
+        if resp.status == 200:
+            data = json.loads(resp.read(65537))
+            claim = data["cluster"]
+            if (
+                data["service"] == "tailprint/1"
+                and claim["name"] == "svc:tailprint"
+                and claim["primary"] is True
+            ):
+                return claim["node"]
+    except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
+        pass
+    finally:
+        conn.close()
+    return None
+
+
+def elect(candidates):
+    """Retain a live incumbent. Resolve concurrent announcements and vacancies numerically."""
+    leaders = [c for c in candidates if c[2]]
+
+    def rank(entry):
+        addr = ipaddress.ip_address(entry[1])
+        return addr.version, int(addr), entry[0]
+
+    return min(leaders or candidates, key=rank)[0] if candidates else None
 
 
 class Network:
@@ -77,6 +117,12 @@ class Network:
         self.port = port
         self.demo = demo
         self.bound = []
+        self.service = None
+        self.leader = None
+        self.advertised = False
+        self.retry_after = 0
+        self.nominee = None
+        self.rounds = 0
         self.lock = threading.Lock()
         self.peers = {}
         self.error = ""
@@ -87,6 +133,18 @@ class Network:
         own = status["Self"]
         self.name = own.get("HostName") or socket.gethostname()
         self.ips = tail_ips(own)
+        self.node_id = own.get("ID") or (self.ips[0] if self.ips else "local")
+        self.eligible = "tag:tailprint" in (own.get("Tags") or [])
+        self.suffix = (
+            (
+                (status.get("CurrentTailnet") or {}).get("MagicDNSSuffix")
+                or status.get("MagicDNSSuffix")
+                or ""
+            )
+            .lower()
+            .rstrip(".")
+        )
+        self.service_host = "tailprint." + self.suffix if self.suffix else ""
         self.dns = set(
             filter(
                 None, (self.name.lower(), own.get("DNSName", "").lower().rstrip("."))
@@ -94,11 +152,14 @@ class Network:
         )
         nodes = []
         known = {}
+        trusted = set()
         for node in (status.get("Peer") or {}).values():
             ips = tail_ips(node)
             if not ips:
                 continue
             stable_id = node.get("ID") or ips[0]
+            if "tag:tailprint" in (node.get("Tags") or []):
+                trusted.add(stable_id)
             for ip in ips:
                 known[ip] = stable_id
             nodes.append(
@@ -111,6 +172,7 @@ class Network:
             )
         with self.lock:
             self.known = known
+            self.trusted = trusted
         return nodes
 
     def refresh(self):
@@ -119,17 +181,25 @@ class Network:
 
         def inspect(node):
             key, name, ips, online = node
+            catalog = None
             queues = None
             ip = ips[0]
             if online:
                 for ip in ips:
-                    queues = peer_catalog(ip, self.port)
+                    catalog = read_catalog(ip, self.port)
+                    queues = catalog["printers"] if catalog else None
                     if queues is not None:
                         break
             if queues is None and key not in self.peers:
                 return key, None
             old = self.peers.get(key, {})
             return key, {
+                "id": key,
+                "ip": ip,
+                "rank_ip": ips[0],
+                "cluster": catalog["cluster"]
+                if catalog and "cluster" in catalog
+                else old.get("cluster", {}),
                 "host": name,
                 "url": "http://" + hostport(ip, self.port),
                 "online": queues is not None,
@@ -141,11 +211,87 @@ class Network:
         with self.lock:
             self.peers = found
             self.error = ""
+        if self.service:
+            self.choose(found)
+
+    def announcement(self):
+        return {
+            "name": "svc:tailprint",
+            "node": self.node_id,
+            "candidate": bool(
+                self.service
+                and self.eligible
+                and self.service_host
+                and time.monotonic() >= self.retry_after
+            ),
+            "primary": self.advertised
+            and self.service is not None
+            and self.service.active,
+        }
+
+    def choose(self, peers):
+        own = self.announcement()
+        candidates = (
+            [(self.node_id, self.ips[0], own["primary"])] if own["candidate"] else []
+        )
+        for key, peer in peers.items():
+            claim = peer["cluster"]
+            if (
+                key in self.trusted
+                and peer["online"]
+                and isinstance(claim, dict)
+                and claim.get("name") == "svc:tailprint"
+                and claim.get("candidate") is True
+            ):
+                candidates.append((key, peer["rank_ip"], claim.get("primary") is True))
+        winner = elect(candidates)
+        if winner != self.nominee:
+            self.nominee, self.rounds = winner, 0
+        self.rounds += 1
+        if winner != self.node_id:
+            self.advertised = False
+            self.leader = (
+                winner
+                if any(key == winner and primary for key, _, primary in candidates)
+                else None
+            )
+            self.service.stop()
+            if winner is None:
+                self.error = "Нет доступного кандидата с тегом tag:tailprint."
+            return
+        if own["primary"]:
+            return
+        self.leader = None
+        if self.rounds < 2:
+            return
+        incumbent = reachable_primary(self.service_host)
+        if isinstance(incumbent, str) and incumbent in self.trusted:
+            self.leader = incumbent
+            return
+        try:
+            self.service.start()
+        except (OSError, PrintError, subprocess.SubprocessError) as exc:
+            self.advertised = False
+            self.retry_after = time.monotonic() + 45
+            self.error = str(exc)
+            logging.warning("Анонс svc:tailprint: %s", exc)
+            return
+        self.leader = self.node_id
+        self.advertised = True
 
     def run(self, stop):
         while not stop.is_set():
             try:
+                provision_error = ""
+                if self.service:
+                    try:
+                        self.service.provision()
+                    except (OSError, ValueError, PrintError) as exc:
+                        provision_error = f"Tailscale Services API: {exc}"
+                        logging.warning("%s", provision_error)
                 self.refresh()
+                if provision_error:
+                    self.error = provision_error
             except (
                 PrintError,
                 OSError,
@@ -153,6 +299,10 @@ class Network:
                 KeyError,
                 subprocess.TimeoutExpired,
             ) as exc:
+                if self.service:
+                    self.advertised = False
+                    self.leader = self.nominee = None
+                    self.service.stop()
                 logging.warning("Tailscale: %s", exc)
                 with self.lock:
                     self.known = {}
@@ -160,4 +310,4 @@ class Network:
                     self.peers = {
                         k: {**p, "online": False} for k, p in self.peers.items()
                     }
-            stop.wait(20)
+            stop.wait(5 if self.service else 20)

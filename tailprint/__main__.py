@@ -9,6 +9,8 @@ import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from . import background
+from .service import Advertisement, withdraw
 from .backends import Backend, DemoBackend, PrintError
 from .network import Network, hostport, read_status
 from .server import Application, Server
@@ -16,8 +18,8 @@ from .store import Store
 
 
 @contextmanager
-def instance_lock(directory):
-    file = (directory / "agent.lock").open("a+b")
+def instance_lock(directory, name="agent.lock"):
+    file = (directory / name).open("a+b")
     try:
         if os.name == "nt":
             import msvcrt
@@ -62,10 +64,29 @@ def main():
         action="store_true",
         help="локальный пример без Tailscale и физической печати",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--background", action="store_true", help="запустить агент в фоне"
+    )
+    mode.add_argument(
+        "--stop",
+        action="store_true",
+        help="остановить агент через локальный порт управления",
+    )
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="режим прямой печати без Tailscale Services",
+    )
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("Укажите порт в диапазоне 1–65535.")
     os.umask(0o077)
+    directory = (args.data_dir or Path.home() / ".tailprint").resolve()
+    if args.stop:
+        return background.stop(args.port)
+    if args.background:
+        return background.launch(directory, args.port)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
@@ -78,10 +99,13 @@ def main():
             )
             status = {"Self": {"HostName": "studio-demo", "TailscaleIPs": []}}
         else:
-            directory = args.data_dir or Path.home() / ".tailprint"
             status = read_status()
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         stack.enter_context(instance_lock(directory))
+        marker = directory / "service-target"
+        if marker.exists() and not args.demo:
+            with instance_lock(directory, "service.lock"):
+                withdraw(marker)
         tmp = directory / "spool"
         tmp.mkdir(mode=0o700, exist_ok=True)
         for old in tmp.glob("job-*"):
@@ -107,19 +131,29 @@ def main():
                 )
             allowed_ips = [s.server_address[0] for s in servers[1:]]
             net.bound = allowed_ips
-        stop = threading.Event()
+            if not args.standalone:
+                gateway = stack.enter_context(Server("127.0.0.1", 0, app, gateway=True))
+                servers.append(gateway)
+                net.service = Advertisement(directory, gateway.server_port)
+        stop = app.stop
         for s in servers:
             threading.Thread(target=s.serve_forever, daemon=True).start()
 
+        discovery = None
         if not args.demo:
-            threading.Thread(target=net.run, args=(stop,), daemon=True).start()
+            discovery = threading.Thread(target=net.run, args=(stop,), daemon=True)
+            discovery.start()
         worker = threading.Thread(target=app.worker, args=(stop,), daemon=True)
         worker.start()
         print(
             "Управление на этом компьютере: http://127.0.0.1:" + str(args.port),
             flush=True,
         )
+        if net.service and net.service_host:
+            print("Tailscale Service: https://" + net.service_host, flush=True)
         for s in servers[1:]:
+            if s.gateway:
+                continue
             print(
                 "Печать из Tailscale: http://"
                 + hostport(s.server_address[0], args.port),
@@ -129,6 +163,9 @@ def main():
             print("Демонстрационный режим. Физическая печать отключена.", flush=True)
         if hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        ready = os.environ.pop("TAILPRINT_READY_FILE", None)
+        if ready:
+            Path(ready).touch()
         try:
             while not stop.wait(1):
                 pass
@@ -139,6 +176,10 @@ def main():
             app.wake.set()
             for s in servers:
                 s.shutdown()
+            if discovery:
+                discovery.join()
+            if net.service:
+                net.service.stop()
             worker.join()
 
 

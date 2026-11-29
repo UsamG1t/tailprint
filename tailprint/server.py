@@ -2,6 +2,10 @@ import contextlib
 import importlib.resources
 import json
 import logging
+import os
+import ipaddress
+from concurrent.futures import ThreadPoolExecutor
+from . import relay
 import socket
 import subprocess
 import sys
@@ -12,9 +16,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .backends import PrintError
+from .backends import PrintError, command
 from .documents import settings, validate_file
-from .network import hostport
+from .network import executable, hostport
 from .store import Problem
 
 MAX_PDF = 25 * 1024**2
@@ -27,6 +31,7 @@ ASSETS = {
 
 class Application:
     def __init__(self, store, backend, network, tmp):
+        self.stop = threading.Event()
         self.store = store
         self.backend = backend
         self.net = network
@@ -55,6 +60,11 @@ class Application:
                                 str(source),
                                 json.dumps(opts),
                             ],
+                            env={
+                                k: v
+                                for k, v in os.environ.items()
+                                if k != "TAILPRINT_TS_API_TOKEN"
+                            },
                             capture_output=True,
                             timeout=145,
                         )
@@ -91,7 +101,8 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, ip, port, app, admin=False):
+    def __init__(self, ip, port, app, admin=False, gateway=False):
+        self.gateway = gateway
         self.admin = admin
         self.app = app
         self.address_family = socket.AF_INET6 if ":" in ip else socket.AF_INET
@@ -144,6 +155,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorize(self):
         net = self.server.app.net
+        if self.server.gateway:
+            # This loopback listener is reserved for tailscaled's Serve proxy.
+            host = self.headers.get("Host", "").lower()
+            if (
+                not net.service_host
+                or host not in {net.service_host, net.service_host + ":443"}
+                or self.headers.get("X-Forwarded-Proto") != "https"
+                or self.headers.get("X-Forwarded-Host", "").lower() != host
+            ):
+                raise Problem(403, "Откройте HTTPS-адрес сервиса.")
+            if self.command == "POST" and (
+                self.headers.get("Origin") != "https://" + host
+                or self.headers.get("X-Tailprint") != "1"
+            ):
+                raise Problem(403, "Неверный источник запроса.")
+            if not net.announcement()["primary"]:
+                raise Problem(503, "Идёт переключение основного узла.")
+            ip = str(ipaddress.ip_address(self.headers.get("X-Forwarded-For", "")))
+            if ip in net.ips:
+                return net.node_id
+            actor = net.known.get(ip)
+            if not actor:
+                try:
+                    node = json.loads(
+                        command([executable(), "whois", "--json", ip], timeout=3)
+                    )
+                    actor = node["Node"]["StableID"]
+                except (
+                    PrintError,
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    subprocess.TimeoutExpired,
+                ):
+                    pass
+            if not actor:
+                raise Problem(403, "Не удалось определить устройство Tailscale.")
+            return actor
         port = self.server.server_address[1]
         names = (
             {"localhost", "127.0.0.1"}
@@ -196,6 +245,24 @@ class Handler(BaseHTTPRequestHandler):
         actor = self.authorize()
         path = urlsplit(self.path).path
         admin = self.server.admin
+        gateway = self.server.gateway
+        relayed = path == "/api/relay/jobs"
+        if relayed:
+            if (
+                gateway
+                or admin
+                or not net.service
+                or actor not in net.trusted
+                or actor != net.leader
+            ):
+                raise Problem(403, "Пересылка разрешена только выбранному primary.")
+            actor = self.headers.get("X-TailPrint-Actor", "")
+            if (
+                not actor.isascii()
+                or not 0 < len(actor) <= 128
+                or not actor.isprintable()
+            ):
+                raise Problem(400, "Неверный идентификатор отправителя.")
         if self.command == "GET":
             if path in ASSETS:
                 file, mime = ASSETS[path]
@@ -208,7 +275,12 @@ class Handler(BaseHTTPRequestHandler):
                 )
             elif path == "/api/v1/catalog":
                 self.output(
-                    200, {"service": "tailprint/1", "printers": app.store.published()}
+                    200,
+                    {
+                        "service": "tailprint/1",
+                        "printers": app.store.published(),
+                        "cluster": net.announcement() if net.service else {},
+                    },
                 )
             elif path == "/api/network":
                 with net.lock:
@@ -219,7 +291,20 @@ class Handler(BaseHTTPRequestHandler):
                         "host": net.name,
                         "admin": admin,
                         "demo": net.demo,
-                        "peers": peers,
+                        "peers": [
+                            p
+                            for p in peers
+                            if isinstance(p.get("cluster"), dict)
+                            and p["cluster"].get("name") == "svc:tailprint"
+                        ]
+                        if gateway
+                        else peers,
+                        "central": gateway,
+                        "nodeId": net.node_id,
+                        "leader": net.leader,
+                        "serviceUrl": "https://" + net.service_host
+                        if net.service and net.service_host
+                        else "",
                         "printers": app.store.published(),
                         "error": error,
                         "url": "http://" + hostport(net.bound[0], net.port)
@@ -227,8 +312,39 @@ class Handler(BaseHTTPRequestHandler):
                         else "",
                     },
                 )
-            elif path == "/api/jobs":
-                self.output(200, app.store.history(actor))
+            elif path == "/api/jobs" or relayed:
+                jobs = app.store.history(actor)
+                if gateway:
+                    for job in jobs:
+                        job["host"] = net.name
+                    with net.lock:
+                        peers = [
+                            p
+                            for p in net.peers.values()
+                            if p["online"]
+                            and p["cluster"].get("name") == "svc:tailprint"
+                        ]
+
+                    def history(peer):
+                        try:
+                            return [
+                                dict(job, host=peer["host"])
+                                for job in relay.request(peer, net.port, actor)
+                                if isinstance(job, dict)
+                            ]
+                        except Problem:
+                            return []
+
+                    with ThreadPoolExecutor(max_workers=12) as pool:
+                        for batch in pool.map(history, peers):
+                            jobs.extend(
+                                j
+                                for j in batch
+                                if isinstance(j, dict)
+                                and isinstance(j.get("created"), int)
+                            )
+                    jobs.sort(key=lambda j: j["created"], reverse=True)
+                self.output(200, jobs[:60])
             elif path == "/api/local" and admin:
                 self.output(
                     200,
@@ -250,7 +366,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(409, "Такой очереди больше нет на компьютере.")
             app.store.publish(obj["name"], obj["enabled"])
             self.output(200, {"ok": True})
-        elif path == "/api/jobs":
+        elif path == "/api/stop" and admin:
+            self.output(200, {"ok": True})
+            app.stop.set()
+        elif path == "/api/jobs" or relayed:
             self.submit(actor)
         else:
             raise Problem(404, "Действие недоступно.")
@@ -290,6 +409,26 @@ class Handler(BaseHTTPRequestHandler):
                 validate_file(Path(name).suffix.lower(), pdf)
             except ValueError as exc:
                 raise Problem(415, str(exc))
+            if self.server.gateway:
+                owner = field("owner")
+                if owner != app.net.node_id:
+                    with app.net.lock:
+                        peer = app.net.peers.get(owner)
+                    if (
+                        not peer
+                        or not peer["online"]
+                        or peer["cluster"].get("name") != "svc:tailprint"
+                    ):
+                        raise Problem(503, "Узел этого принтера недоступен.")
+                    args = {
+                        "id": key,
+                        "printer": printer,
+                        "copies": copies,
+                        "name": name,
+                    }
+                    result = relay.request(peer, app.net.port, actor, args, pdf, opts)
+                    self.output(202, result)
+                    return
             app.store.enqueue(actor, key, printer, copies, name, pdf, opts)
         finally:
             app.uploads.release()

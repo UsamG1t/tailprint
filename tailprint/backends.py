@@ -13,10 +13,12 @@ class PrintError(Exception):
 
 def command(args, timeout=12):
     env = {**os.environ, "LC_ALL": "C"}
+    env.pop("TAILPRINT_TS_API_TOKEN", None)
     try:
         result = subprocess.run(
             args,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             timeout=timeout,
             env=env,
             encoding="utf-8",
