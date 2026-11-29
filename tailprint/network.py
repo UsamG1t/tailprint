@@ -113,7 +113,8 @@ def elect(candidates):
 
 
 class Network:
-    def __init__(self, status, port, demo=False):
+    def __init__(self, status, port, demo=False, candidate_tag="tag:tailprint"):
+        self.candidate_tag = candidate_tag
         self.port = port
         self.demo = demo
         self.bound = []
@@ -134,7 +135,7 @@ class Network:
         self.name = own.get("HostName") or socket.gethostname()
         self.ips = tail_ips(own)
         self.node_id = own.get("ID") or (self.ips[0] if self.ips else "local")
-        self.eligible = "tag:tailprint" in (own.get("Tags") or [])
+        self.eligible = self.candidate_tag in (own.get("Tags") or [])
         self.suffix = (
             (
                 (status.get("CurrentTailnet") or {}).get("MagicDNSSuffix")
@@ -158,7 +159,7 @@ class Network:
             if not ips:
                 continue
             stable_id = node.get("ID") or ips[0]
-            if "tag:tailprint" in (node.get("Tags") or []):
+            if self.candidate_tag in (node.get("Tags") or []):
                 trusted.add(stable_id)
             for ip in ips:
                 known[ip] = stable_id
@@ -257,7 +258,7 @@ class Network:
             )
             self.service.stop()
             if winner is None:
-                self.error = "Нет доступного кандидата с тегом tag:tailprint."
+                self.error = f"Нет доступного кандидата с тегом {self.candidate_tag}."
             return
         if own["primary"]:
             return

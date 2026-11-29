@@ -78,7 +78,14 @@ def main():
         action="store_true",
         help="режим прямой печати без Tailscale Services",
     )
+    parser.add_argument(
+        "--candidate-tag",
+        default="tag:tailprint",
+        help="тег узлов, которым агенты доверяют роль primary",
+    )
     args = parser.parse_args()
+    if not args.candidate_tag.startswith("tag:") or len(args.candidate_tag) <= 4:
+        parser.error("Укажите Tailscale-тег кандидатов в формате tag:name.")
     if not 1 <= args.port <= 65535:
         parser.error("Укажите порт в диапазоне 1–65535.")
     os.umask(0o077)
@@ -112,7 +119,7 @@ def main():
             if old.is_dir() and not old.is_symlink():
                 shutil.rmtree(old)
         backend = DemoBackend() if args.demo else Backend(args.sumatra)
-        net = Network(status, args.port, args.demo)
+        net = Network(status, args.port, args.demo, args.candidate_tag)
         store = Store(directory)
         app = Application(store, backend, net, tmp)
         servers = [stack.enter_context(Server("127.0.0.1", args.port, app, True))]
